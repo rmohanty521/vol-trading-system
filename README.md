@@ -127,4 +127,11 @@ Flat at the starting $100,000 with zero P&L: the bot placed no trades in this pe
 GitHub started the scheduled runs 3 to 9 hours late, and `scripts/ci_run.py` skipped
 any run that didn't start at 15:xx New York, so every scheduled run, Friday rebalances
 included, exited without trading or reporting. It now checks the time the run was
-scheduled for instead. Regenerate the chart with `python scripts/plot_pnl.py`.
+scheduled for instead.
+
+That wasn't enough: Friday runs kept starting after the 4pm close, where the bot found
+the market closed and stopped. It now sends the orders anyway. Alpaca holds them and
+fills them at the next open, and the next daily run reports the fill rate. Every order
+id includes the rebalance date and ticker, so a repeated run can't trade twice.
+
+Regenerate the chart with `python scripts/plot_pnl.py`.
