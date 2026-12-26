@@ -8,6 +8,7 @@ Two brokers share one interface:
 import os
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -18,6 +19,8 @@ from voltrade.features import build_features, make_dataset
 from voltrade.models import make_models
 
 MIN_TRADE_USD = 25.0  # skip tiny rebalances: not worth the spread
+ORDER_PREFIX = "voltrade-"  # marks this bot's orders at Alpaca
+WAITING = {"new", "accepted", "pending_new", "accepted_for_bidding", "partially_filled", "held"}
 
 
 @dataclass
@@ -35,12 +38,21 @@ class OrderResult:
 # ---------- signal ----------
 
 
-def compute_targets(model_name="ridge", refresh=True):
+def drop_unfinished_bar(px, today):
+    """Remove today's row. During market hours it only covers part of the day,
+    and the model was trained on full days."""
+    return px[px.index < pd.Timestamp(today)]
+
+
+def compute_targets(model_name="ridge", refresh=True, unfinished_day=None):
     """Train on all labeled history, forecast the latest day, return target weights.
 
+    unfinished_day: pass today's date when the market is open, None otherwise.
     Returns (weights Series indexed by ticker, forecast vols Series, as-of date).
     """
     px = load_prices(refresh=refresh)
+    if unfinished_day is not None:
+        px = drop_unfinished_bar(px, unfinished_day)
     X, y = make_dataset(px)
     model = make_models(X.columns)[model_name].fit(X, y)
 
@@ -75,7 +87,13 @@ class DryRunBroker:
     def positions(self):
         return {}
 
-    def submit(self, symbol, side, notional):
+    def sent_symbols(self, tag):
+        return set()
+
+    def last_fill_rate(self):
+        return None
+
+    def submit(self, symbol, side, notional, tag=""):
         res = OrderResult(symbol, side, round(notional, 2))
         self.orders.append(res)
         return res
@@ -108,7 +126,37 @@ class AlpacaBroker:
     def positions(self):
         return {p.symbol: float(p.market_value) for p in self.client.get_all_positions()}
 
-    def submit(self, symbol, side, notional):
+    def _bot_orders(self, days=10):
+        """This bot's own recent orders, newest first."""
+        from alpaca.trading.enums import QueryOrderStatus
+        from alpaca.trading.requests import GetOrdersRequest
+
+        orders = self.client.get_orders(GetOrdersRequest(
+            status=QueryOrderStatus.ALL, limit=500,
+            after=datetime.now(timezone.utc) - timedelta(days=days),
+        ))
+        return [o for o in orders if o.client_order_id.startswith(ORDER_PREFIX)]
+
+    def sent_symbols(self, tag):
+        """Symbols already ordered in the rebalance `tag`, so a rerun can't double up."""
+        return {o.symbol for o in self._bot_orders()
+                if o.client_order_id.startswith(f"{ORDER_PREFIX}{tag}-")}
+
+    def last_fill_rate(self):
+        """Filled / submitted for the latest rebalance, or None while orders still wait."""
+        orders = self._bot_orders()
+        if not orders:
+            return None
+        newest = orders[0].client_order_id.rsplit("-", 1)[0]
+        batch = [str(o.status.value) for o in orders
+                 if o.client_order_id.rsplit("-", 1)[0] == newest]
+        if any(s in WAITING for s in batch):
+            return None
+        return sum(s == "filled" for s in batch) / len(batch)
+
+    def submit(self, symbol, side, notional, tag=""):
+        """Send one market order. If the market is closed, Alpaca holds it for the
+        next open. The id is built from tag + symbol, and Alpaca rejects repeats."""
         from alpaca.trading.enums import OrderSide, TimeInForce
         from alpaca.trading.requests import MarketOrderRequest
 
@@ -117,6 +165,7 @@ class AlpacaBroker:
             notional=round(notional, 2),
             side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
             time_in_force=TimeInForce.DAY,
+            client_order_id=f"{ORDER_PREFIX}{tag}-{symbol}" if tag else None,
         )
         t0 = time.perf_counter()
         order = self.client.submit_order(order_data=req)
@@ -151,14 +200,20 @@ def plan_orders(targets, equity, positions, min_trade=MIN_TRADE_USD):
     return sells + buys
 
 
-def rebalance(broker, targets, fill_wait_s=30):
-    """Send orders and return (results, summary dict)."""
+def rebalance(broker, targets, fill_wait_s=30, tag="", market_open=True):
+    """Send orders and return (results, summary dict).
+
+    With the market closed, orders queue for the next open, so there are no fills
+    to check yet. The next daily run reports them (see last_fill_rate).
+    """
     dry = isinstance(broker, DryRunBroker)
     equity = broker.equity()
-    orders = plan_orders(targets, equity, broker.positions())
-    results = [broker.submit(s, side, n) for s, side, n in orders]
+    already = broker.sent_symbols(tag) if tag else set()
+    orders = [o for o in plan_orders(targets, equity, broker.positions()) if o[0] not in already]
+    results = [broker.submit(s, side, n, tag) for s, side, n in orders]
 
-    if results and not dry:
+    checked = bool(results) and not dry and market_open
+    if checked:
         time.sleep(fill_wait_s)  # market orders usually fill in well under this
         results = [broker.check_fill(r) for r in results]
 
@@ -168,7 +223,8 @@ def rebalance(broker, targets, fill_wait_s=30):
         "n_orders": len(results),
         "traded_notional": sum(r.notional for r in results),
         "gross_target": float(targets.sum()),
-        "fill_rate": None if dry or not results else sum(r.filled for r in results) / len(results),
+        "queued_for_open": bool(results) and not market_open,
+        "fill_rate": sum(r.filled for r in results) / len(results) if checked else None,
         "median_latency_ms": float(np.median(lat)) if lat else None,
     }
     return results, summary

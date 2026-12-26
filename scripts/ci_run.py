@@ -10,7 +10,7 @@ github.event.schedule), not the time it actually started. Without SCHEDULE
 (local runs) it falls back to the current time.
 
 - Fridays: rebalance (matches config.REBALANCE = W-FRI). If the run starts
-  after the close, run_bot still reports equity / P&L and skips trading.
+  after the close, the orders queue at Alpaca and fill at the next open.
 - other weekdays: report equity and P&L only
 
 usage: SCHEDULE="30 19 * * 1-5" python scripts/ci_run.py [--force-rebalance | --force-pnl]
@@ -61,4 +61,7 @@ if __name__ == "__main__":
         print(f"{label}now {now:%a %H:%M} New York: not the 15:30 run, skipping")
         sys.exit(0)
     print(f"{label}now {now:%a %H:%M} New York: running run_bot {' '.join(args)}")
+    if "--pnl" not in args and schedule:
+        # named after the scheduled day, so a late start still counts for that Friday
+        args.append(f"--id={scheduled_time(now, schedule):%Y-%m-%d}")
     run(args)
